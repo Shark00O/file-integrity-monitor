@@ -560,6 +560,7 @@ class FimGui:
         total_checked = 0
         total_changes = 0
         total_errors = 0
+        total_left_out = 0
         mass = False
         incomplete = False
         try:
@@ -570,12 +571,23 @@ class FimGui:
                 key_path = get_key_path()
                 folder_name = root.name or str(root)
                 if action == "init":
-                    result = create_baseline(root, baseline_dir, key_path)
+                    result = create_baseline(root, baseline_dir, key_path,
+                                             skip_unreadable=True)
                     all_rows.extend(
                         (folder_name, r.relative_path, "OK", str(r.size), r.mtime_utc)
                         for r in result.records
                     )
                     total_checked += len(result.records)
+                    if result.errors:
+                        total_left_out += len(result.errors)
+                        left_out = "; ".join(
+                            line.rsplit(": ", 1)[-1] for line in result.errors
+                        )
+                        self._results.put((
+                            "alert",
+                            f"Baseline created without {len(result.errors)} "
+                            f"file(s) that could not be read: {left_out}",
+                        ))
                 elif action == "verify":
                     result = verify_baseline(root, baseline_dir, key_path)
                     self._last_result = result
@@ -607,12 +619,23 @@ class FimGui:
                     if result.incomplete:
                         self._results.put(("alert", f"INCOMPLETE scan in {root.name}: {len(result.unreadable)} file(s) could not be read."))
                 elif action == "update":
-                    result = update_baseline(root, baseline_dir, key_path)
+                    result = update_baseline(root, baseline_dir, key_path,
+                                             skip_unreadable=True)
                     all_rows.extend(
                         (folder_name, r.relative_path, "OK", str(r.size), r.mtime_utc)
                         for r in result.records
                     )
                     total_checked += len(result.records)
+                    if result.errors:
+                        total_left_out += len(result.errors)
+                        left_out = "; ".join(
+                            line.rsplit(": ", 1)[-1] for line in result.errors
+                        )
+                        self._results.put((
+                            "alert",
+                            f"Baseline updated without {len(result.errors)} "
+                            f"file(s) that could not be read: {left_out}",
+                        ))
                 elif action == "rotate-key":
                     count = rotate_baseline_key(baseline_dir, key_path)
                     total_checked += count
@@ -632,17 +655,26 @@ class FimGui:
             elif action == "rotate-key":
                 self._results.put(("status", f"Key rotated: {total_checked} files re-encrypted."))
             elif action == "init":
-                self._results.put(("status", f"Baseline created: {total_checked} files."))
-                self._results.put(("card", ("protected", f"Baseline created: {total_checked} files.")))
-                self._results.put(("counts", (total_checked, total_checked, 0, 0)))
+                left = total_left_out
+                note = f"Baseline created: {total_checked} files."
+                if left:
+                    note += f" {left} file(s) left out (could not be read)."
+                self._results.put(("status", note))
+                self._results.put(("card", ("protected", note)))
+                self._results.put(("counts", (total_checked, total_checked, 0, left)))
             elif action == "update":
-                self._results.put(("status", f"Baseline updated: {total_checked} files."))
-                self._results.put(("card", ("protected", f"Baseline updated: {total_checked} files.")))
-                self._results.put(("counts", (total_checked, total_checked, 0, 0)))
+                left = total_left_out
+                note = f"Baseline updated: {total_checked} files."
+                if left:
+                    note += f" {left} file(s) left out (could not be read)."
+                self._results.put(("status", note))
+                self._results.put(("card", ("protected", note)))
+                self._results.put(("counts", (total_checked, total_checked, 0, left)))
             self._results.put(("rows", all_rows))
         except Exception as exc:
+            LOGGER.exception("Baseline action %s failed", action)
             self._results.put(("status", f"Error: {exc}"))
-            self._results.put(("alert", str(exc)))
+            self._results.put(("alert", f"{action} failed: {exc}\nSee fim.log for the full error."))
         finally:
             self._results.put(("done", None))
 
@@ -931,9 +963,38 @@ class FimGui:
             messagebox.showerror("File Integrity Monitor", str(exc))
 
 
+def _enable_dpi_awareness() -> None:
+    """Tell Windows this app is DPI aware, before any window exists.
+
+    Without this, Windows bitmap-scales Tkinter at 125%/150% and
+    the whole window looks blurry. Per-monitor v2 when available,
+    system-aware as a fallback. No-op on other systems.
+    """
+    try:
+        import ctypes
+        shcore = ctypes.windll.shcore
+        shcore.SetProcessDpiAwareness(2)
+        return
+    except Exception:
+        pass
+    try:
+        import ctypes
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
 def main() -> None:
     """Open the main window."""
+    _enable_dpi_awareness()
     root = tk.Tk()
+    try:
+        # Scale text to the real display DPI, so it stays crisp
+        # instead of being stretched by Windows. 1.0 to 2.0 only.
+        scale = root.winfo_fpixels("1i") / 72.0
+        root.tk.call("tk", "scaling", max(1.0, min(2.0, scale)))
+    except Exception:
+        pass
     FimGui(root)
     root.mainloop()
 

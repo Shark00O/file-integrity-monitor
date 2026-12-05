@@ -95,6 +95,6 @@ def test_network_failure_returns_error_not_exception() -> None:
     assert result["is_update_available"] is False
 
 
-def test_version_constant_is_1_2_0() -> None:
+def test_version_constant_is_1_2_1() -> None:
     """The version constant must match the v1.2 release."""
-    assert VERSION == "1.2.0"
+    assert VERSION == "1.2.1"

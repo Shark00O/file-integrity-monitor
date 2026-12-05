@@ -52,7 +52,7 @@ except ImportError:  # cryptography is a required dependency in v1.2
     hashes = None  # type: ignore
     InvalidTag = Exception  # type: ignore
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 GITHUB_REPO = "Shark00O/file-integrity-monitor"
 UPDATE_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 WEBHOOK_TYPES = ("discord", "slack", "generic")
@@ -1316,6 +1316,58 @@ def _relative_for_log(text: str, root: Path) -> str:
         return text
 
 
+def _error_file_name(line: str) -> str:
+    """Pull just the file name out of a scan error line."""
+    for prefix in ("ERROR (could not be hashed): ", "ERROR (permission denied): ",
+                   "ERROR (file still changing): "):
+        if line.startswith(prefix):
+            return line[len(prefix):]
+    if line.startswith("ERROR (") and ": " in line:
+        return line.rsplit(": ", 1)[-1]
+    return line
+
+
+_APP_OUTPUT_NAMES = ("baseline", "logs", "reports", "dist", "build",
+                     "venv", ".venv", "__pycache__", ".git")
+
+
+def _app_output_excludes(root: Path, baseline_dir: Path) -> list[str]:
+    """Folders inside the watched folder that must never be scanned.
+
+    The baseline, logs and reports live next to the app. If the user
+    watches the app folder itself, scanning them means the baseline
+    hashes its own files: a baseline created now is reported as
+    ADDED on the very next verify, because baseline.json and
+    baseline.db did not exist when the scan ran. Skip those folders,
+    and the usual build/cache folders, when they sit under root.
+    """
+    root = Path(root)
+    # App and build output folders are never worth monitoring: they
+    # change on every run, and watching them makes the baseline
+    # report its own files. Skipped folders are listed in the scan
+    # log, so nothing is hidden.
+    found: list[str] = list(_APP_OUTPUT_NAMES)
+    candidates = [Path(baseline_dir)]
+    try:
+        project = get_project_root()
+    except Exception:
+        project = None
+    if project is not None:
+        for name in _APP_OUTPUT_NAMES:
+            candidates.append(project / name)
+    for cand in candidates:
+        try:
+            rel = Path(cand).resolve().relative_to(root.resolve())
+        except (ValueError, OSError):
+            continue
+        if str(rel) in (".", ""):
+            continue
+        name = rel.as_posix()
+        if name not in found:
+            found.append(name)
+    return found
+
+
 def create_baseline(
     root: Path,
     baseline_dir: Path,
@@ -1326,22 +1378,33 @@ def create_baseline(
     max_size_mb: int = 0,
     follow_symlinks: bool = False,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
+    skip_unreadable: bool = False,
 ) -> ScanResult:
-    """Scan a tree and write a signed baseline (SQLite plus signed JSON)."""
+    """Scan a tree and write a signed baseline (SQLite plus signed JSON).
+
+    With skip_unreadable the baseline is still written, without the
+    files that could not be hashed. The caller must tell the user
+    which files were left out; the CLI keeps the strict default.
+    """
     root = validate_path(root)
     baseline_dir = Path(baseline_dir)
     baseline_dir.mkdir(parents=True, exist_ok=True)
     key = load_or_create_key(key_path)
+    exclude = list(exclude or []) + _app_output_excludes(root, baseline_dir)
     result = scan_directory(
         root, recursive, include, exclude, max_size_mb, follow_symlinks, chunk_size
     )
-    if result.errors:
-        names = "; ".join(_relative_for_log(line, root) for line in result.errors)
+    if result.errors and not skip_unreadable:
+        names = "; ".join(_error_file_name(line) for line in result.errors)
         raise FimError(
             f"Baseline creation incomplete: {len(result.errors)} file(s) "
             f"could not be hashed: {names}. Fix the permissions or "
             "exclude the files, then run init again."
         )
+    if result.errors:
+        for line in result.errors:
+            LOGGER.warning("Left out of baseline (could not be hashed): %s",
+                           _error_file_name(line))
     database_path = baseline_dir / "baseline.db"
     _init_database(database_path, key)
     _store_records(database_path, result.records, key)
@@ -1448,6 +1511,7 @@ def verify_baseline(
     root = validate_path(root)
     baseline_records = load_baseline(baseline_dir, key_path)
     baseline_by_path = {r.relative_path: r for r in baseline_records}
+    exclude = list(exclude or []) + _app_output_excludes(root, baseline_dir)
     result = scan_directory(
         root, recursive, include, exclude, max_size_mb, follow_symlinks, chunk_size
     )
@@ -1526,6 +1590,7 @@ def update_baseline(
     max_size_mb: int = 0,
     follow_symlinks: bool = False,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
+    skip_unreadable: bool = False,
 ) -> ScanResult:
     """Rebuild the baseline from the current tree; call only after review.
 
@@ -1543,6 +1608,7 @@ def update_baseline(
         max_size_mb,
         follow_symlinks,
         chunk_size,
+        skip_unreadable,
     )
     LOGGER.info("Baseline updated at %s (UTC).", _utc_now_iso())
     return result

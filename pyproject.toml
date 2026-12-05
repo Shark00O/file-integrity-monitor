@@ -1,6 +1,6 @@
 [project]
 name = "file-integrity-monitor"
-version = "1.2.1"
+version = "1.2.2"
 description = "File Integrity Monitor - SHA-256 baseline, verify and monitor."
 requires-python = ">=3.11"
 

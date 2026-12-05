@@ -48,6 +48,12 @@ it is protected with DPAPI where that is available; otherwise the
 OS keyring is used when it is there, with the key file as a
 fallback. `fim.py rotate-key` replaces the key.
 
+## What is new in v1.2.2
+
+- Fixed the Windows exe: it now bundles the cryptography package, so Create Baseline works. The build script checks cryptography is installed and checks both exes were actually built.
+- Error dialogs show the full reason, and watching the app folder itself now warns you to pick a different folder.
+- Count boxes on the Overview page are clearer in light and dark mode.
+
 ## What is new in v1.2.1
 
 - Sharp GUI on Windows (DPI aware, PerMonitorV2 manifest).

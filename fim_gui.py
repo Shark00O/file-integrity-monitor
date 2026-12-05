@@ -215,7 +215,7 @@ class FimGui:
             box = ttk.Frame(counts, padding=10, style="Card.TFrame")
             box.grid(row=0, column=i, sticky="ew", padx=(0, 8) if i < 3 else 0)
             counts.columnconfigure(i, weight=1)
-            value = ttk.Label(box, text="—", font=TITLE_FONT)
+            value = ttk.Label(box, text="0", font=(FONT_FAMILY, 16, "bold"))
             value.pack(anchor="w")
             ttk.Label(box, text=label, font=SMALL_FONT).pack(anchor="w")
             self._count_labels[key] = value
@@ -522,6 +522,15 @@ class FimGui:
         if not folders:
             messagebox.showwarning("No folder", "Select a folder first.")
             return
+        for folder in folders:
+            if Path(folder).resolve() == self.project_root.resolve():
+                messagebox.showwarning(
+                    "Watching the app folder",
+                    "You picked the app folder itself. Pick a different "
+                    "folder to watch, for example C:\\fim-test, or the "
+                    "baseline will include the app's own files.",
+                )
+                return
         if self._busy:
             return
         # Confirm before overwriting a baseline, in init or update.
@@ -762,7 +771,11 @@ class FimGui:
     def _show_pending_alerts(self, alerts: list[str]) -> None:
         """Show queued alerts, one dialog, after the queue is drained."""
         if alerts:
-            messagebox.showwarning("File Integrity Monitor", "\n".join(alerts))
+            text = "\n".join(alerts)
+            if "failed" in text.lower() or "error" in text.lower():
+                messagebox.showerror("File Integrity Monitor", text)
+            else:
+                messagebox.showwarning("File Integrity Monitor", text)
 
     # -- monitor / history / updates -------------------------------------
 

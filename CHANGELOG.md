@@ -1,3 +1,10 @@
+## v1.2.2
+
+- Fixed: the Windows exe was built without the cryptography package, so Create Baseline failed with "The cryptography package is required in v1.2". build_exe.bat now bundles cryptography with --collect-all cryptography for both exes, checks cryptography is installed before building, and checks both exes were actually built.
+- Fixed: error dialogs now show errors as errors, with the full reason, not just a warning.
+- Fixed: watching the app folder itself now warns you to pick a different folder, for example C:\fim-test.
+- Fixed: count boxes on the Overview page now show numbers clearly in light and dark mode.
+
 # Changelog
 
 ## 1.2.1

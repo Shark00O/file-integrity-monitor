@@ -42,17 +42,20 @@ from pathlib import Path
 from typing import Any
 
 try:
+    import cryptography
     from cryptography.exceptions import InvalidTag
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     from cryptography.hazmat.primitives.kdf.hkdf import HKDF
     from cryptography.hazmat.primitives import hashes
+    # Imported so PyInstaller bundles the Rust backend with the exe.
+    import cryptography.hazmat.bindings._rust  # noqa: F401
 except ImportError:  # cryptography is a required dependency in v1.2
     AESGCM = None  # type: ignore
     HKDF = None  # type: ignore
     hashes = None  # type: ignore
     InvalidTag = Exception  # type: ignore
 
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 GITHUB_REPO = "Shark00O/file-integrity-monitor"
 UPDATE_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 WEBHOOK_TYPES = ("discord", "slack", "generic")
@@ -510,14 +513,14 @@ DB_MAGIC = b"FIMDB-AESGCM-v1\n"
 def _hkdf_derive(key: bytes, salt: bytes, info: bytes) -> bytes:
     """Derive a 32-byte key from the master key with HKDF-SHA256."""
     if HKDF is None:
-        raise BaselineError("The cryptography package is required in v1.2.")
+        raise BaselineError("The cryptography package is missing from this build. Rebuild with build_exe.bat, which bundles cryptography.")
     return HKDF(algorithm=hashes.SHA256(), length=32, salt=salt, info=info).derive(key)
 
 
 def _aes_encrypt(key: bytes, plaintext: bytes) -> bytes:
     """AES-256-GCM encrypt; returns nonce (12) + ciphertext + tag."""
     if AESGCM is None:
-        raise BaselineError("The cryptography package is required in v1.2.")
+        raise BaselineError("The cryptography package is missing from this build. Rebuild with build_exe.bat, which bundles cryptography.")
     nonce = secrets.token_bytes(12)
     return nonce + AESGCM(key).encrypt(nonce, plaintext, None)
 
@@ -525,7 +528,7 @@ def _aes_encrypt(key: bytes, plaintext: bytes) -> bytes:
 def _aes_decrypt(key: bytes, blob: bytes) -> bytes:
     """AES-256-GCM decrypt; a bad tag raises BaselineError."""
     if AESGCM is None:
-        raise BaselineError("The cryptography package is required in v1.2.")
+        raise BaselineError("The cryptography package is missing from this build. Rebuild with build_exe.bat, which bundles cryptography.")
     if len(blob) < 13:
         raise BaselineError("Baseline tampered or corrupt.")
     try:

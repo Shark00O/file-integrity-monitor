@@ -1,5 +1,37 @@
 # Changelog
 
+## 1.2.1
+
+Fixes for the blurry GUI and for Create Baseline failing on Windows.
+
+### What changed
+
+- The GUI is sharp on Windows now. It tells Windows it is DPI
+  aware before the window opens, scales text to the real display
+  DPI, and the exe ships with a PerMonitorV2 manifest, so it no
+  longer gets bitmap-scaled blurry at 125% or 150%.
+- Create Baseline no longer fails on the first locked file. The
+  GUI lists the files it could not read by name and still creates
+  the baseline without them, instead of stopping with a bare
+  error. The CLI stays strict: `fim init` still fails on an
+  unreadable file, so nothing is silently left out there.
+- The app no longer scans its own output. When the watched folder
+  contains the baseline, logs, reports, dist, build, venv or
+  cache folders, those are skipped. Before this, a baseline made
+  inside the watched folder was reported as ADDED on the very
+  next verify, because baseline.json and baseline.db did not
+  exist when the scan ran.
+- Errors in the GUI show the full message now, and the full error
+  is written to fim.log, instead of a short "Error:" in the
+  status bar.
+- build_exe.bat uses PyInstaller 6.21 or newer with
+  `python -m PyInstaller`, so it works on Python 3.14/3.15 too.
+
+### What breaks
+
+Nothing. Same commands, flags, exit codes and config as 1.2.0.
+
+
 ## 1.2.0
 
 Version 1.2.0 builds on 1.1.0. Nothing from 1.1 was removed.

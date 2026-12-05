@@ -2,7 +2,7 @@
 REM Create a daily Windows Task Scheduler task that runs fim.exe verify.
 REM Run this on Windows 11 as Administrator, in the folder that holds
 REM fim.exe (the installed folder, or the project dist\ folder).
-REM Usage: setup_scheduled_scan.bat "C:\Users\Shaikh\Documents\Important"
+REM Usage: setup_scheduled_scan.bat "C:\Users\you\Documents\Important"
 REM If no folder is given, you will be asked for one.
 REM To remove the task later: schtasks /delete /tn "FileIntegrityMonitor Daily Scan" /f
 

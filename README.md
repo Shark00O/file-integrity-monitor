@@ -34,11 +34,52 @@ Linux). Before every verify, the signature is checked. If someone
 edits the baseline, verification refuses to run and exits with code
 2 instead of trusting a forged file.
 
-Since v1.1, `baseline.json` is also encrypted. It uses an
-HMAC-SHA256 counter-mode stream cipher, with the key derived from the
-HMAC key. That is not AES-256, and I am not going to pretend it is.
-`baseline.db` is still plaintext and relies on OS file permissions.
-`fim.py rotate-key` replaces the key.
+Since v1.2, both `baseline.json` and `baseline.db` are encrypted
+with AES-256-GCM, using the `cryptography` package. Each baseline
+gets its own encryption key, derived from the master key with
+HKDF, so rotating the key for one folder no longer breaks the
+others. The baseline is still signed with HMAC-SHA256 as well, so
+tampering is caught before anything is decrypted. A v1.0 or v1.1
+baseline still loads: it is read with the old format and moved to
+AES-256-GCM on the next `update`, `init` or key rotation. Nothing
+is deleted or overwritten silently in the move. The master key is
+32 random bytes, kept separate from the baseline, and on Windows
+it is protected with DPAPI where that is available; otherwise the
+OS keyring is used when it is there, with the key file as a
+fallback. `fim.py rotate-key` replaces the key.
+
+## What is new in v1.2
+
+Version 1.2.0 builds on v1.1.0. Nothing from v1.1 was removed, and
+a v1.0 or v1.1 baseline still loads and migrates safely (see above).
+
+1. Incomplete scans are honest now. If a file cannot be hashed,
+   verify says INCOMPLETE, lists the unreadable files, and exits
+   with code 2 instead of reporting "No changes detected". Init
+   fails the same way instead of writing a partial baseline. The
+   monitor alerts on a failed scan instead of just logging it.
+2. Real encryption. AES-256-GCM for both `baseline.json` and
+   `baseline.db`, with a separate derived key per baseline (see
+   above). The old home-made stream cipher is only kept to read
+   old baselines; new baselines never use it.
+3. Baseline protection and privacy. Update checks the old baseline
+   before rebuilding it, and the GUI asks before overwriting one.
+   Status and history check the baseline first too. Logs and
+   reports use folder names, never absolute paths, and never log
+   your username or local timezone. Update checks are off by
+   default now, and they do not send the version in the User-Agent.
+4. Verified update checker and small hardening. A download link is
+   only shown when the release also publishes a SHA256SUMS file.
+   Atomic writes use a unique temp file and fsync the directory,
+   the key file is created without a race, CSV reports are written
+   atomically with formula injection escaped, and `alerts.log`
+   rotates instead of growing forever.
+5. A cleaner GUI. Same Tkinter window, but with a sidebar
+   (Overview / Scan / Monitor / History / Settings), a big status
+   card (Protected / Changes found / Incomplete), a progress bar
+   and a working Cancel button, and a search/filter on the file
+   list. Scans still run in a background thread, so the window
+   does not freeze. Dark mode is still there.
 
 ## What is new in v1.1
 
@@ -141,8 +182,9 @@ source venv/bin/activate
 pip install -r requirements.txt
 ```
 
-The core needs no extra packages. `watchdog` (real-time monitoring)
-and `plyer` (desktop notifications) are optional. Without them the
+The core needs `cryptography` in v1.2 (AES-256-GCM, installed
+from `requirements.txt`). `watchdog` (real-time monitoring) and
+`plyer` (desktop notifications) are optional. Without them the
 tool falls back to polling and console/log alerts, and says so.
 
 ## Quick start: 5 commands
@@ -218,7 +260,7 @@ always override the config file.
 | `alert_channels` | `console`, `log`, `desktop`, `email`, `webhook` | `["console", "log"]` |
 | `webhook_url` | Discord/Slack/generic webhook URL (empty = off) | `""` |
 | `webhook_type` | `discord`, `slack`, `generic` | `"discord"` |
-| `check_for_updates` | Allow update checks | `true` |
+| `check_for_updates` | Allow update checks (off by default in v1.2) | `false` |
 | `scheduled_scan_interval_minutes` | In-app scheduled scan, 0 = off, 5-1440 | `0` |
 | `mass_change_threshold` | Files changed that trips a mass-change alert | `10` |
 | `mass_change_percent` | Percent changed that trips it (needs 3 or more files) | `20` |
@@ -246,7 +288,7 @@ changed by another program; someone tampering with the baseline
 itself (the HMAC check fails first).
 
 Cannot detect: an attacker who steals both the baseline and the
-HMAC key and forges a new signed baseline; a kernel-level rootkit
+master key and forges a new signed, AES-256-GCM baseline; a kernel-level rootkit
 that lies to the operating system about file contents; changes in
 folders you never told it to monitor. No file monitor fixes those
 on its own. That is why the key is kept separate, and why you should
@@ -261,12 +303,10 @@ I would rather list the gaps than hide them.
   a real run on Windows 11.
 - The webhook code has only been tested with mocked network calls.
   I have not sent a real alert to a Discord or Slack webhook yet.
-- The GUI has only been tested headless on Linux (the theme logic).
-  I have not clicked through the real window on Windows yet, dark
+- The GUI has been tested under a virtual display on Linux
+  (it opens, switches pages, and a verify fills the table). I have
+  not clicked through the real window on Windows 11 yet, dark
   mode included.
-- The encryption on `baseline.json` is not AES-256. If the HMAC key
-  leaks, an attacker can decrypt the baseline. `baseline.db` is
-  still plaintext.
 - The mass-change rule (10 files, or 20 percent) is a guess I picked.
   It will miss slow ransomware that changes a few files at a time.
 - Big folders have not been benchmarked. I have not tried a 10 GB
@@ -309,7 +349,7 @@ file-integrity-monitor/
 ├── config.json, config.example.json, requirements.txt
 ├── pyproject.toml, .env.example, .gitignore, LICENSE
 ├── baseline/ reports/ logs/
-└── tests/                  pytest tests (72 tests)
+└── tests/                  pytest tests (103 tests)
 ```
 
 ## Tests

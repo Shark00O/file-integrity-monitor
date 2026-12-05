@@ -20,6 +20,8 @@ from typing import Any
 
 from fim_core import (
     alert_for_changes,
+    alert_for_incomplete,
+    alert_for_monitor_failure,
     get_project_root,
     verify_baseline,
 )
@@ -110,11 +112,14 @@ def _run_polling(
             )
         except Exception as exc:
             LOGGER.error("Monitor scan failed: %s", exc)
+            alert_for_monitor_failure(exc, config, log_dir, root.name)
             cycles += 1
             if max_cycles is not None and cycles >= max_cycles:
                 break
             _STOP_REQUESTED.wait(interval)
             continue
+        if result.incomplete:
+            alert_for_incomplete(result.unreadable, config, log_dir, root.name)
         if result.changes:
             total_changes += len(result.changes)
             alert_for_changes(result.changes, config, log_dir, result, str(root))
@@ -140,8 +145,11 @@ def _run_watchdog(
     from watchdog.events import FileSystemEventHandler
     from watchdog.observers import Observer
 
+    import time
+
     log_dir = get_project_root() / "logs"
     state: dict[str, Any] = {"changes": 0, "cycles": 0, "dirty": True}
+    last_scan = 0.0
 
     class ChangeHandler(FileSystemEventHandler):
         """Mark the tree dirty on any filesystem event."""
@@ -156,8 +164,13 @@ def _run_watchdog(
     observer.start()
     try:
         while not _STOP_REQUESTED.is_set():
+            # Polling safety net: even with no filesystem events, a
+            # full verify runs at least once per interval.
+            if time.monotonic() - last_scan >= interval:
+                state["dirty"] = True
             if state["dirty"]:
                 state["dirty"] = False
+                last_scan = time.monotonic()
                 try:
                     result = verify_baseline(
                         root,
@@ -173,7 +186,10 @@ def _run_watchdog(
                     )
                 except Exception as exc:
                     LOGGER.error("Monitor scan failed: %s", exc)
+                    alert_for_monitor_failure(exc, config, log_dir, root.name)
                     result = None
+                if result is not None and result.incomplete:
+                    alert_for_incomplete(result.unreadable, config, log_dir, root.name)
                 if result is not None and result.changes:
                     state["changes"] += len(result.changes)
                     alert_for_changes(

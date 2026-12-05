@@ -32,7 +32,11 @@ def test_update_available_when_newer() -> None:
             {
                 "name": "FileIntegrityMonitor.exe",
                 "browser_download_url": "https://example.com/FileIntegrityMonitor.exe",
-            }
+            },
+            {
+                "name": "SHA256SUMS.txt",
+                "browser_download_url": "https://example.com/SHA256SUMS.txt",
+            },
         ],
     }
     with mock.patch("urllib.request.urlopen", return_value=_fake_response(payload)):
@@ -40,6 +44,27 @@ def test_update_available_when_newer() -> None:
     assert result["latest_version"] == "v9.9.9"
     assert result["is_update_available"] is True
     assert result["download_url"].endswith("FileIntegrityMonitor.exe")
+    assert result["checksum_verified"] is True
+    assert result["sha256sums_url"].endswith("SHA256SUMS.txt")
+
+
+def test_update_without_checksum_hides_download_url() -> None:
+    """A release with no SHA256SUMS file must not show a download URL."""
+    payload = {
+        "tag_name": "v9.9.9",
+        "html_url": "https://example.com/releases/tag/v9.9.9",
+        "assets": [
+            {
+                "name": "FileIntegrityMonitor.exe",
+                "browser_download_url": "https://example.com/FileIntegrityMonitor.exe",
+            }
+        ],
+    }
+    with mock.patch("urllib.request.urlopen", return_value=_fake_response(payload)):
+        result = check_for_update("1.1.0")
+    assert result["is_update_available"] is True
+    assert result["download_url"] == ""
+    assert result["checksum_verified"] is False
 
 
 def test_no_update_when_current() -> None:
@@ -70,6 +95,6 @@ def test_network_failure_returns_error_not_exception() -> None:
     assert result["is_update_available"] is False
 
 
-def test_version_constant_is_1_1_0() -> None:
-    """The version constant must match the v1.1 release."""
-    assert VERSION == "1.1.0"
+def test_version_constant_is_1_2_0() -> None:
+    """The version constant must match the v1.2 release."""
+    assert VERSION == "1.2.0"

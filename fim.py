@@ -23,17 +23,20 @@ from fim_core import (
     ConfigError,
     FimError,
     alert_for_changes,
+    alert_for_incomplete,
     check_for_update,
     create_baseline,
     enable_windows_colours,
+    find_all_baseline_dirs,
     find_baseline_dir,
     get_history,
+    get_key_path,
     get_project_root,
     get_status,
     load_config,
     print_summary,
     resolve_baseline_dir,
-    rotate_baseline_key,
+    rotate_all_baseline_keys,
     setup_logging,
     update_baseline,
     validate_path,
@@ -196,6 +199,7 @@ def _command_verify(args: argparse.Namespace) -> int:
     """Verify every monitored folder against its baseline."""
     config, pairs, key_path = _resolve_settings(args)
     any_changes = False
+    any_incomplete = False
     for root, baseline_dir in pairs:
         if len(pairs) > 1:
             print(f"Folder: {root}")
@@ -207,15 +211,28 @@ def _command_verify(args: argparse.Namespace) -> int:
             **_scan_kwargs(config, args),
         )
         print_summary(result)
+        if result.incomplete:
+            any_incomplete = True
+            print(
+                f"INCOMPLETE - {len(result.unreadable)} file(s) could not be read. "
+                "This scan is NOT clean."
+            )
+            for item in result.unreadable:
+                print(f"  {item}")
+            alert_for_incomplete(
+                result.unreadable, config, _project_root() / "logs", root.name
+            )
         if result.changes:
             alert_for_changes(
                 result.changes,
                 config,
                 _project_root() / "logs",
                 result,
-                str(root),
+                root.name,
             )
             any_changes = True
+    if any_incomplete:
+        return EXIT_ERROR
     return EXIT_CHANGES if any_changes else EXIT_OK
 
 
@@ -241,11 +258,19 @@ def _command_update(args: argparse.Namespace) -> int:
 
 def _command_rotate_key(args: argparse.Namespace) -> int:
     """Re-encrypt/re-sign each baseline with a fresh 32-byte key."""
-    _config, pairs, key_path = _resolve_settings(args)
+    config, pairs, key_path = _resolve_settings(args)
+    base = (
+        Path(args.baseline_dir)
+        if args.baseline_dir
+        else _project_root() / str(config.get("baseline_path", "baseline"))
+    )
+    # The key file is shared, so every baseline using it is rotated together.
+    targets = [baseline_dir for _root, baseline_dir in pairs]
+    counts = rotate_all_baseline_keys(targets + find_all_baseline_dirs(base), key_path)
     for root, baseline_dir in pairs:
-        count = rotate_baseline_key(baseline_dir, key_path)
-        print(f"Key rotated for {root}: {count} files re-encrypted.")
-    print("Old key no longer verifies the baseline; keep the new key safe.")
+        print(f"Key rotated for {root}: {counts[baseline_dir.resolve()]} files re-encrypted.")
+    print(f"{len(counts)} baseline(s) re-encrypted with the new key.")
+    print("Old key no longer verifies the baselines; keep the new key safe.")
     return EXIT_OK
 
 
@@ -273,8 +298,9 @@ def _status_baseline_dirs(args: argparse.Namespace) -> list[Path]:
 
 def _command_status(args: argparse.Namespace) -> int:
     """Show baseline metadata and the last scan, per folder."""
+    key_path = get_key_path()
     for baseline_dir in _status_baseline_dirs(args):
-        status = get_status(baseline_dir)
+        status = get_status(baseline_dir, key_path)
         print("File Integrity Monitor - status")
         print(f"  Monitored path: {status['monitored_path']}")
         print(f"  Baseline created: {status['created_utc']}")
@@ -288,8 +314,9 @@ def _command_status(args: argparse.Namespace) -> int:
 
 def _command_history(args: argparse.Namespace) -> int:
     """List the most recent scans from the history table, per folder."""
+    key_path = get_key_path()
     for baseline_dir in _status_baseline_dirs(args):
-        rows = get_history(baseline_dir, limit=20)
+        rows = get_history(baseline_dir, limit=20, key_path=key_path)
         if not rows:
             print(f"No scans recorded yet for {baseline_dir}.")
             continue
@@ -324,8 +351,16 @@ def _command_check_update(args: argparse.Namespace) -> int:
         print("An update is available.")
         if result.get("download_url"):
             print(f"Download: {result['download_url']}")
-        elif result.get("release_url"):
-            print(f"Release page: {result['release_url']}")
+            print(
+                "Before running it, check the SHA256 in "
+                f"{result.get('sha256sums_url', 'SHA256SUMS.txt')}."
+            )
+        else:
+            print(
+                "No download link is shown: this release has no "
+                "SHA256SUMS file to check the download against. "
+                f"See the release page: {result.get('release_url', '')}"
+            )
     else:
         print("You are up to date.")
     return EXIT_OK
@@ -364,13 +399,17 @@ def _command_schedule(args: argparse.Namespace) -> int:
             )
             print(f"Folder: {root}")
             print_summary(result)
+            if result.incomplete:
+                alert_for_incomplete(
+                    result.unreadable, config, _project_root() / "logs", root.name
+                )
             if result.changes:
                 alert_for_changes(
                     result.changes,
                     config,
                     _project_root() / "logs",
                     result,
-                    str(root),
+                    root.name,
                 )
         try:
             time.sleep(minutes * 60)

@@ -13,6 +13,14 @@ if "%FOLDER%"=="" (
   pause
   exit /b 1
 )
+REM A quote in the folder path would break out of the /tr quotes
+REM and inject extra arguments, so refuse it up front.
+echo "%FOLDER%" | findstr /C:"\"" >nul
+if not errorlevel 1 (
+  echo ERROR: folder path must not contain a double quote.
+  pause
+  exit /b 1
+)
 if not exist "%~dp0fim.exe" (
   echo ERROR: fim.exe not found next to this script.
   echo Copy this script into the folder that holds fim.exe and run it again.

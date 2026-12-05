@@ -36,7 +36,7 @@ def test_baseline_json_is_signed(monitored_dir, baseline_dir, key_path) -> None:
     data = json.loads((baseline_dir / "baseline.json").read_text(encoding="utf-8"))
     assert "hmac" in data
     assert len(data["hmac"]) == 64
-    assert data["format"] == "fim-encrypted-v1"
+    assert data["format"] == "fim-encrypted-v2"
     # The plaintext (file names, version) must not appear in the file.
     raw = (baseline_dir / "baseline.json").read_text(encoding="utf-8")
     assert "a.txt" not in raw
@@ -75,7 +75,7 @@ def test_verify_without_baseline_raises(baseline_dir, key_path) -> None:
 def test_status_reports_file_count(monitored_dir, baseline_dir, key_path) -> None:
     """Status must report the monitored path and the file count."""
     create_baseline(monitored_dir, baseline_dir, key_path)
-    status = get_status(baseline_dir)
+    status = get_status(baseline_dir, key_path)
     assert status["file_count"] == 3
     assert status["monitored_path"] == str(monitored_dir.resolve())
     assert status["created_utc"]
@@ -86,7 +86,7 @@ def test_history_is_empty_before_any_verify(
 ) -> None:
     """History is empty until at least one verification has run."""
     create_baseline(monitored_dir, baseline_dir, key_path)
-    assert get_history(baseline_dir) == []
+    assert get_history(baseline_dir, key_path=key_path) == []
 
 
 def test_exclude_pattern_skips_files(monitored_dir, baseline_dir, key_path) -> None:

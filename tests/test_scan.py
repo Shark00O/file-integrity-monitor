@@ -118,7 +118,7 @@ def test_verify_writes_report(
     assert data["counts"]["modified"] == 1
     assert (report_dir / reports[0].name.replace(".json", ".txt")).exists()
     assert (report_dir / reports[0].name.replace(".json", ".csv")).exists()
-    assert len(get_history(baseline_dir)) == 1
+    assert len(get_history(baseline_dir, key_path=key_path)) == 1
 
 
 def test_verify_on_missing_folder_raises(tmp_path, baseline_dir, key_path) -> None:

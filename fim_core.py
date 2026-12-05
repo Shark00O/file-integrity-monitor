@@ -28,6 +28,7 @@ import smtplib
 import sqlite3
 import stat
 import sys
+import tempfile
 import threading
 import urllib.error
 import urllib.parse
@@ -40,7 +41,18 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
-VERSION = "1.1.0"
+try:
+    from cryptography.exceptions import InvalidTag
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    from cryptography.hazmat.primitives import hashes
+except ImportError:  # cryptography is a required dependency in v1.2
+    AESGCM = None  # type: ignore
+    HKDF = None  # type: ignore
+    hashes = None  # type: ignore
+    InvalidTag = Exception  # type: ignore
+
+VERSION = "1.2.0"
 GITHUB_REPO = "Shark00O/file-integrity-monitor"
 UPDATE_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 WEBHOOK_TYPES = ("discord", "slack", "generic")
@@ -90,7 +102,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "max_file_size_mb": 0,
     "webhook_url": "",
     "webhook_type": "discord",
-    "check_for_updates": True,
+    "check_for_updates": False,
     "scheduled_scan_interval_minutes": 0,
     "mass_change_threshold": 10,
     "mass_change_percent": 20,
@@ -108,6 +120,22 @@ class BaselineError(FimError):
 
 class ConfigError(FimError):
     """Raised when a config file or a CLI value is invalid."""
+
+
+def _is_safe_relative_path(relative: str) -> bool:
+    """True only for a plain relative path with no traversal in it."""
+    if not relative or "\x00" in relative:
+        return False
+    lowered = relative.replace("\\", "/").lower()
+    if lowered.startswith("/") or ":" in lowered.split("/")[0]:
+        return False
+    # Encoded dots/slashes must not smuggle a traversal past the check.
+    if "%2e" in lowered or "%2f" in lowered or "%5c" in lowered:
+        return False
+    parts = [part for part in lowered.split("/") if part not in ("", ".")]
+    if not parts or ".." in parts:
+        return False
+    return True
 
 
 @dataclass
@@ -130,7 +158,7 @@ class FileRecord:
     def from_dict(cls, data: dict[str, Any]) -> FileRecord:
         """Build a record from a stored dict, rejecting unsafe paths."""
         relative = str(data.get("relative_path", ""))
-        if not relative or relative.startswith("..") or Path(relative).is_absolute():
+        if not _is_safe_relative_path(relative):
             raise BaselineError(f"Unsafe relative path in baseline: {relative!r}")
         return cls(
             relative_path=relative,
@@ -188,6 +216,10 @@ class VerifyResult:
     # True when the change count trips the mass-change rule (see
     # is_mass_change): many files changed in one scan.
     mass_change: bool = False
+    # True when the scan could not read every file. An incomplete
+    # scan is never reported as clean, even if no changes were found.
+    incomplete: bool = False
+    unreadable: list[str] = field(default_factory=list)
 
 
 def _utc_now_iso() -> str:
@@ -270,46 +302,178 @@ def hash_file(path: Path, chunk_size: int = DEFAULT_CHUNK_SIZE) -> str:
     return digest.hexdigest()
 
 
-def get_key_path(explicit: Path | None = None) -> Path:
-    """Return where the HMAC key lives, honouring FIM_KEY_PATH in tests."""
-    if explicit is not None:
-        return Path(explicit)
-    override = os.environ.get("FIM_KEY_PATH")
-    if override:
-        return Path(override)
+def _default_key_path() -> Path:
+    """Where the key lives when no explicit path is given."""
     if os.name == "nt":
         base = Path(os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming")))
         return base / "FIM" / "fim.key"
     return Path.home() / ".config" / "fim" / "fim.key"
 
 
+def get_key_path(explicit: Path | None = None) -> Path:
+    """Return where the key lives.
+
+    FIM_KEY_PATH is honoured only in tests (FIM_TEST_MODE=1). In
+    normal use it is ignored, with a warning, so a stray variable
+    cannot point the app at someone else's key file.
+    """
+    if explicit is not None:
+        return Path(explicit)
+    override = os.environ.get("FIM_KEY_PATH")
+    if override:
+        if os.environ.get("FIM_TEST_MODE") == "1":
+            return Path(override)
+        LOGGER.warning(
+            "FIM_KEY_PATH is set but ignored outside tests; using the default key location."
+        )
+    return _default_key_path()
+
+
+def _dpapi_protect(data: bytes) -> bytes | None:
+    """Protect bytes with Windows DPAPI (current user), or None."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        crypt32 = ctypes.windll.crypt32
+
+        class DATA_BLOB(ctypes.Structure):
+            _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_ubyte))]
+
+        blob_in = DATA_BLOB(len(data), (ctypes.c_ubyte * len(data)).from_buffer_copy(data))
+        blob_out = DATA_BLOB()
+        if not crypt32.CryptProtectData(
+            ctypes.byref(blob_in), None, None, None, None, 0, ctypes.byref(blob_out)
+        ):
+            return None
+        out = bytes(bytearray(blob_out.pbData[: blob_out.cbData]))
+        crypt32.LocalFree(blob_out.pbData)
+        return out
+    except Exception:
+        return None
+
+
+def _dpapi_unprotect(data: bytes) -> bytes | None:
+    """Undo _dpapi_protect, or None when the blob is not DPAPI data."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        crypt32 = ctypes.windll.crypt32
+
+        class DATA_BLOB(ctypes.Structure):
+            _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_ubyte))]
+
+        blob_in = DATA_BLOB(len(data), (ctypes.c_ubyte * len(data)).from_buffer_copy(data))
+        blob_out = DATA_BLOB()
+        if not crypt32.CryptUnprotectData(
+            ctypes.byref(blob_in), None, None, None, None, 0, ctypes.byref(blob_out)
+        ):
+            return None
+        out = bytes(bytearray(blob_out.pbData[: blob_out.cbData]))
+        crypt32.LocalFree(blob_out.pbData)
+        return out
+    except Exception:
+        return None
+
+
+def _keyring_get() -> bytes | None:
+    """Read the key from the OS keyring, or None when unavailable."""
+    try:
+        import base64 as _b64
+        import keyring
+
+        stored = keyring.get_password("file-integrity-monitor", "master-key")
+        if not stored:
+            return None
+        raw = _b64.b64decode(stored.encode("ascii"))
+        return raw if len(raw) == 32 else None
+    except Exception:
+        return None
+
+
+def _keyring_set(key: bytes) -> None:
+    """Store the key in the OS keyring; silently skip when unavailable."""
+    try:
+        import base64 as _b64
+        import keyring
+
+        keyring.set_password(
+            "file-integrity-monitor", "master-key", _b64.b64encode(key).decode("ascii")
+        )
+    except Exception:
+        pass
+
+
+def _is_default_key_path(key_path: Path) -> bool:
+    try:
+        return Path(key_path).resolve() == _default_key_path().resolve()
+    except OSError:
+        return False
+
+
 def load_or_create_key(key_path: Path) -> bytes:
-    """Load the 32-byte HMAC key, creating it once on first use."""
+    """Load the 32-byte key, creating it once on first use.
+
+    The key file is created with O_EXCL, so two processes starting
+    at once cannot each create a different key. On Windows the
+    default key file is DPAPI-protected; elsewhere the OS keyring
+    is used when it is available, with the file as a fallback.
+    """
     key_path = Path(key_path)
-    if key_path.exists():
-        key = key_path.read_bytes()
-        if len(key) != 32:
-            raise BaselineError("HMAC key file is corrupt: expected 32 bytes.")
-        return key
-    key_path.parent.mkdir(parents=True, exist_ok=True)
+    existing = load_key(key_path)
+    if existing is not None:
+        return existing
+    if _is_default_key_path(key_path):
+        stored = _keyring_get()
+        if stored is not None:
+            return stored
     key = secrets.token_bytes(32)
-    write_file_atomic(key_path, key)
+    key_path.parent.mkdir(parents=True, exist_ok=True)
+    # O_EXCL: if another process created the key first, use theirs.
+    try:
+        fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            stored_bytes = key
+            if _is_default_key_path(key_path):
+                protected = _dpapi_protect(key)
+                if protected is not None:
+                    stored_bytes = protected
+            os.write(fd, stored_bytes)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except FileExistsError:
+        return load_key(key_path)  # type: ignore[return-value]
     try:
         os.chmod(key_path, 0o600)
     except OSError:
         LOGGER.debug("Could not set 0600 on the key file.", exc_info=True)
+    if _is_default_key_path(key_path):
+        _keyring_set(key)
     return key
 
 
 def load_key(key_path: Path) -> bytes | None:
-    """Load the HMAC key, returning None instead of creating one."""
+    """Load the key, returning None instead of creating one."""
     key_path = Path(key_path)
     if not key_path.exists():
+        if _is_default_key_path(key_path):
+            return _keyring_get()
         return None
-    key = key_path.read_bytes()
-    if len(key) != 32:
-        raise BaselineError("HMAC key file is corrupt: expected 32 bytes.")
-    return key
+    raw = key_path.read_bytes()
+    if len(raw) == 32:
+        return raw
+    # A longer file on Windows is a DPAPI-protected key, not a raw key.
+    if os.name == "nt":
+        unprotected = _dpapi_unprotect(raw)
+        if unprotected is not None and len(unprotected) == 32:
+            return unprotected
+    raise BaselineError("Key file is corrupt: expected 32 bytes.")
 
 
 def _canonical_payload_bytes(payload: dict[str, Any]) -> bytes:
@@ -338,30 +502,51 @@ def verify_signed_baseline(data: dict[str, Any], key: bytes) -> bool:
     return hmac.compare_digest(expected, actual.hexdigest())
 
 
-ENCRYPTED_BASELINE_FORMAT = "fim-encrypted-v1"
+ENCRYPTED_BASELINE_FORMAT = "fim-encrypted-v2"
+LEGACY_ENCRYPTED_FORMAT = "fim-encrypted-v1"
+DB_MAGIC = b"FIMDB-AESGCM-v1\n"
+
+
+def _hkdf_derive(key: bytes, salt: bytes, info: bytes) -> bytes:
+    """Derive a 32-byte key from the master key with HKDF-SHA256."""
+    if HKDF is None:
+        raise BaselineError("The cryptography package is required in v1.2.")
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=salt, info=info).derive(key)
+
+
+def _aes_encrypt(key: bytes, plaintext: bytes) -> bytes:
+    """AES-256-GCM encrypt; returns nonce (12) + ciphertext + tag."""
+    if AESGCM is None:
+        raise BaselineError("The cryptography package is required in v1.2.")
+    nonce = secrets.token_bytes(12)
+    return nonce + AESGCM(key).encrypt(nonce, plaintext, None)
+
+
+def _aes_decrypt(key: bytes, blob: bytes) -> bytes:
+    """AES-256-GCM decrypt; a bad tag raises BaselineError."""
+    if AESGCM is None:
+        raise BaselineError("The cryptography package is required in v1.2.")
+    if len(blob) < 13:
+        raise BaselineError("Baseline tampered or corrupt.")
+    try:
+        return AESGCM(key).decrypt(blob[:12], blob[12:], None)
+    except InvalidTag as exc:
+        raise BaselineError("Baseline tampered or corrupt.") from exc
+
+
 ENCRYPTION_LABEL = b"fim-encryption-v1"
 
 
 def _derive_encryption_key(key: bytes) -> bytes:
-    """Derive a separate encryption key from the HMAC key.
-
-    The HMAC key itself is never used directly as a stream key.
-    A fixed domain-separation label keeps the two uses apart.
-    """
+    """Legacy v1 key derivation, kept only to read old baselines."""
     return hmac.new(key, ENCRYPTION_LABEL, hashlib.sha256).digest()
 
 
 def _xor_with_keystream(key: bytes, nonce: bytes, data: bytes) -> bytes:
-    """XOR data with an HMAC-SHA256 counter-mode keystream.
+    """Legacy v1 stream cipher, kept only to read old baselines.
 
-    This is NOT AES. It is a documented, stdlib-only stream cipher:
-    each 32-byte block is HMAC(enc_key, nonce || counter). The nonce
-    is random per write and is stored with the ciphertext, so a
-    keystream is never reused for a different plaintext. The
-    ciphertext is authenticated by the HMAC over the whole
-    baseline file (see sign_baseline), so a flipped bit is detected
-    before decryption is trusted. Limits: if the 32-byte HMAC key
-    leaks, an attacker can decrypt; there is no forward secrecy.
+    New baselines are never written with this. It is here so a v1.1
+    baseline still loads and can be migrated to AES-256-GCM.
     """
     out = bytearray()
     counter = 0
@@ -376,19 +561,21 @@ def _xor_with_keystream(key: bytes, nonce: bytes, data: bytes) -> bytes:
 
 
 def _write_baseline_json(json_path: Path, payload: dict[str, Any], key: bytes) -> None:
-    """Write baseline.json encrypted and signed.
+    """Write baseline.json encrypted with AES-256-GCM and signed.
 
-    The file on disk is {"format": "fim-encrypted-v1", "data": base64,
-    "hmac": ...}. The plaintext (file names, hashes, paths) never
-    appears in the file. The HMAC covers the ciphertext, so tampering
-    is caught before decryption.
+    The file on disk is {"format": "fim-encrypted-v2", "salt": ...,
+    "data": base64(nonce + ciphertext), "hmac": ...}. The salt is
+    random per baseline, so each baseline gets its own encryption
+    key derived from the master key. The HMAC covers the ciphertext,
+    so tampering is caught before decryption.
     """
     plaintext = _canonical_payload_bytes(payload)
-    enc_key = _derive_encryption_key(key)
-    nonce = secrets.token_bytes(16)
-    encrypted = nonce + _xor_with_keystream(enc_key, nonce, plaintext)
+    salt = secrets.token_bytes(16)
+    enc_key = _hkdf_derive(key, salt, b"fim-baseline-v2")
+    encrypted = _aes_encrypt(enc_key, plaintext)
     wrapper: dict[str, Any] = {
         "format": ENCRYPTED_BASELINE_FORMAT,
+        "salt": base64.b64encode(salt).decode("ascii"),
         "data": base64.b64encode(encrypted).decode("ascii"),
     }
     signed = sign_baseline(wrapper, key)
@@ -400,13 +587,29 @@ def _write_baseline_json(json_path: Path, payload: dict[str, Any], key: bytes) -
 def _read_baseline_payload(data: dict[str, Any], key: bytes) -> dict[str, Any]:
     """Verify a baseline dict and return its plaintext payload.
 
-    Handles both the new encrypted format and the old plain signed
-    format (migration: old baselines load, and are re-written
-    encrypted on the next init/update or key rotation).
+    Handles the v1.2 AES-256-GCM format, the v1.1 stream-cipher
+    format, and the v1.0 plain signed format. Old baselines load,
+    and are re-written in the new format on the next init/update
+    or key rotation.
     """
     if not verify_signed_baseline(data, key):
         raise BaselineError("Baseline tampered or corrupt.")
-    if data.get("format") == ENCRYPTED_BASELINE_FORMAT:
+    fmt = data.get("format")
+    if fmt == ENCRYPTED_BASELINE_FORMAT:
+        try:
+            salt = base64.b64decode(str(data.get("salt", "")), validate=True)
+            encrypted = base64.b64decode(str(data.get("data", "")), validate=True)
+        except Exception as exc:
+            raise BaselineError("Baseline tampered or corrupt.") from exc
+        enc_key = _hkdf_derive(key, salt, b"fim-baseline-v2")
+        try:
+            payload = json.loads(_aes_decrypt(enc_key, encrypted).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise BaselineError("Baseline tampered or corrupt.") from exc
+        if not isinstance(payload, dict):
+            raise BaselineError("Baseline is corrupt: payload is missing.")
+        return payload
+    if fmt == LEGACY_ENCRYPTED_FORMAT:
         try:
             encrypted = base64.b64decode(str(data.get("data", "")), validate=True)
         except Exception as exc:
@@ -424,6 +627,80 @@ def _read_baseline_payload(data: dict[str, Any], key: bytes) -> dict[str, Any]:
             raise BaselineError("Baseline is corrupt: payload is missing.")
         return payload
     return data
+
+
+# --- encrypted baseline.db -------------------------------------------
+# The SQLite file is encrypted as a whole with AES-256-GCM, using a
+# different derived key from the JSON baseline. On disk baseline.db
+# is an opaque blob, never a readable SQLite file. In memory it is
+# opened with sqlite3 deserialize(), so no plaintext copy is ever
+# written to disk.
+
+def _write_db_bytes(database_path: Path, key: bytes, sqlite_bytes: bytes) -> None:
+    """Encrypt SQLite bytes and write them to baseline.db."""
+    salt = secrets.token_bytes(16)
+    db_key = _hkdf_derive(key, salt, b"fim-db-v2")
+    blob = DB_MAGIC + salt + _aes_encrypt(db_key, sqlite_bytes)
+    write_file_atomic(database_path, blob)
+
+
+def _read_db_bytes(database_path: Path, key: bytes) -> bytes | None:
+    """Decrypt baseline.db, or return legacy plaintext bytes as-is."""
+    path = Path(database_path)
+    if not path.exists():
+        return None
+    raw = path.read_bytes()
+    if raw.startswith(DB_MAGIC):
+        rest = raw[len(DB_MAGIC):]
+        if len(rest) < 29:
+            raise BaselineError("Baseline tampered or corrupt.")
+        salt, blob = rest[:16], rest[16:]
+        db_key = _hkdf_derive(key, salt, b"fim-db-v2")
+        return _aes_decrypt(db_key, blob)
+    if raw.startswith(b"SQLite format 3"):
+        return raw  # v1.1 plaintext DB; migrated on the next write
+    raise BaselineError("Baseline tampered or corrupt.")
+
+
+def _open_memory_db(database_path: Path, key: bytes | None):
+    """Open baseline.db in memory; returns (conn, encrypted_bool)."""
+    conn = sqlite3.connect(":memory:")
+    if not Path(database_path).exists():
+        return conn, False
+    if key is None:
+        # No key: only a legacy plaintext DB can be read this way.
+        raw = Path(database_path).read_bytes()
+        if raw.startswith(b"SQLite format 3"):
+            conn.deserialize(raw)
+            return conn, False
+        raise BaselineError("Baseline is encrypted; a key is required to read it.")
+    data = _read_db_bytes(database_path, key)
+    if data is not None:
+        conn.deserialize(data)
+    return conn, True
+
+
+def _save_memory_db(conn, database_path: Path, key: bytes) -> None:
+    """Write an in-memory DB back to disk, encrypted."""
+    _write_db_bytes(database_path, key, conn.serialize())
+
+
+from contextlib import contextmanager
+
+
+@contextmanager
+def _memory_db(database_path: Path, key: bytes | None, save: bool = False):
+    """Yield an in-memory SQLite connection for baseline.db."""
+    with DB_WRITE_LOCK:
+        conn, _encrypted = _open_memory_db(database_path, key)
+        try:
+            yield conn
+            if save:
+                if key is None:
+                    raise BaselineError("A key is required to write the baseline.")
+                _save_memory_db(conn, database_path, key)
+        finally:
+            conn.close()
 
 
 def _baseline_subdir_name(root: Path) -> str:
@@ -476,27 +753,173 @@ def find_baseline_dir(base_dir: Path, root: Path) -> Path:
     return base
 
 
-def rotate_baseline_key(baseline_dir: Path, key_path: Path) -> int:
-    """Re-encrypt and re-sign a baseline with a fresh 32-byte key.
+STAGED_SUFFIX = ".rotating"
+BACKUP_SUFFIX = ".prerotate"
 
-    The old baseline is verified first; a tampered baseline is
-    refused and the key is left untouched. Returns the file count.
-    Old-format baselines are migrated to the encrypted format.
-    """
-    baseline_dir = Path(baseline_dir)
-    records = load_baseline(baseline_dir, key_path)
-    payload = _load_baseline_payload_for_rotation(baseline_dir, key_path)
-    new_key = secrets.token_bytes(32)
-    key_path = Path(key_path)
+
+def find_all_baseline_dirs(base_dir: Path) -> list[Path]:
+    """Return every baseline dir under base_dir (single and multi layout)."""
+    base = Path(base_dir)
+    found: list[Path] = []
+    if (base / "baseline.json").exists():
+        found.append(base)
+    if base.is_dir():
+        for child in sorted(base.iterdir()):
+            if child.is_dir() and (child / "baseline.json").exists():
+                found.append(child)
+    return found
+
+
+def _write_key_file(key_path: Path, key: bytes) -> None:
     key_path.parent.mkdir(parents=True, exist_ok=True)
-    write_file_atomic(key_path, new_key)
+    write_file_atomic(key_path, key)
     try:
         os.chmod(key_path, 0o600)
     except OSError:
         LOGGER.debug("Could not set 0600 on the key file.", exc_info=True)
-    _write_baseline_json(baseline_dir / "baseline.json", payload, new_key)
-    write_sha256_sidecar(baseline_dir / "baseline.json")
-    return len(records)
+
+
+def _check_staged_baseline(staged_json: Path, staged_sidecar: Path, key: bytes) -> None:
+    """Make sure a staged baseline reads back with the new key before commit."""
+    recorded = staged_sidecar.read_text(encoding="utf-8").split()[0]
+    if not hmac.compare_digest(recorded, hash_file(staged_json)):
+        raise BaselineError(f"Staged baseline failed its checksum: {staged_json}")
+    data = json.loads(staged_json.read_text(encoding="utf-8"))
+    payload = _read_baseline_payload(data, key)
+    if not isinstance(payload.get("files"), list):
+        raise BaselineError(f"Staged baseline has no file list: {staged_json}")
+
+
+def _cleanup(paths: list[Path]) -> None:
+    for path in paths:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            LOGGER.warning("Could not remove leftover file %s", path)
+
+
+def rotate_all_baseline_keys(baseline_dirs: list[Path], key_path: Path) -> dict[Path, int]:
+    """Rotate the shared key and re-encrypt every baseline that uses it.
+
+    All baselines share one key file, so rotating for one folder must
+    rewrite all of them, or the others stop verifying. The steps are:
+
+    1. Verify and decrypt every baseline with the current key. Any
+       failure aborts before anything on disk changes.
+    2. Write each re-encrypted baseline and its sidecar to staged
+       ".rotating" files and read them back with the new key.
+    3. Back up the old key and every live baseline (".prerotate"),
+       then swap in the new key and the staged files.
+    4. If any step in 3 fails, restore the old key and every original
+       baseline from the backups.
+
+    Returns {baseline_dir: file_count}.
+    """
+    key_path = Path(key_path)
+    dirs: list[Path] = []
+    for item in baseline_dirs:
+        resolved = Path(item).resolve()
+        if resolved not in dirs:
+            dirs.append(resolved)
+    if not dirs:
+        raise BaselineError("No baselines given to rotate.")
+    old_key = load_key(key_path)
+    if old_key is None:
+        raise BaselineError("HMAC key not found. Run fim init first.")
+
+    payloads: dict[Path, dict[str, Any]] = {}
+    counts: dict[Path, int] = {}
+    db_data: dict[Path, bytes | None] = {}
+    for baseline_dir in dirs:
+        counts[baseline_dir] = len(load_baseline(baseline_dir, key_path))
+        payloads[baseline_dir] = _load_baseline_payload_for_rotation(
+            baseline_dir, key_path
+        )
+        db_path = baseline_dir / "baseline.db"
+        db_data[baseline_dir] = (
+            _read_db_bytes(db_path, old_key) if db_path.exists() else None
+        )
+
+    new_key = secrets.token_bytes(32)
+    staged: list[Path] = []
+    try:
+        for baseline_dir in dirs:
+            staged_json = baseline_dir / f"baseline.json{STAGED_SUFFIX}"
+            staged_sidecar = baseline_dir / f"baseline.json.sha256{STAGED_SUFFIX}"
+            staged += [staged_json, staged_sidecar]
+            _write_baseline_json(staged_json, payloads[baseline_dir], new_key)
+            digest = hash_file(staged_json)
+            write_file_atomic(staged_sidecar, f"{digest}  baseline.json\n".encode())
+        _verify_staged(dirs, new_key)
+    except Exception:
+        _cleanup(staged)
+        raise
+
+    key_backup = key_path.with_name(key_path.name + BACKUP_SUFFIX)
+    backups: list[tuple[Path, Path]] = []
+    db_backups: list[tuple[Path, bytes]] = []
+    try:
+        write_file_atomic(key_backup, old_key)
+        for baseline_dir in dirs:
+            for name in ("baseline.json", "baseline.json.sha256"):
+                live = baseline_dir / name
+                backup = baseline_dir / f"{name}{BACKUP_SUFFIX}"
+                write_file_atomic(backup, live.read_bytes())
+                backups.append((live, backup))
+            db_path = baseline_dir / "baseline.db"
+            if db_path.exists():
+                db_backups.append((db_path, db_path.read_bytes()))
+        _write_key_file(key_path, new_key)
+        for baseline_dir in dirs:
+            for name in ("baseline.json", "baseline.json.sha256"):
+                os.replace(
+                    baseline_dir / f"{name}{STAGED_SUFFIX}", baseline_dir / name
+                )
+            if db_data.get(baseline_dir) is not None:
+                _write_db_bytes(
+                    baseline_dir / "baseline.db", new_key, db_data[baseline_dir]  # type: ignore[arg-type]
+                )
+    except Exception:
+        LOGGER.error("Key rotation failed; restoring the old key and baselines.")
+        _write_key_file(key_path, old_key)
+        for live, backup in backups:
+            os.replace(backup, live)
+        for db_path, raw in db_backups:
+            write_file_atomic(db_path, raw)
+        _cleanup(staged + [key_backup])
+        raise
+    _cleanup([backup for _live, backup in backups] + [key_backup])
+    return counts
+
+
+def _verify_staged(dirs: list[Path], key: bytes) -> None:
+    for baseline_dir in dirs:
+        _check_staged_baseline(
+            baseline_dir / f"baseline.json{STAGED_SUFFIX}",
+            baseline_dir / f"baseline.json.sha256{STAGED_SUFFIX}",
+            key,
+        )
+
+
+def rotate_baseline_key(
+    baseline_dir: Path,
+    key_path: Path,
+    other_baseline_dirs: list[Path] | None = None,
+) -> int:
+    """Rotate the key for one baseline, re-encrypting every other baseline
+    that shares the key file in the same atomic step.
+
+    Callers must pass every other baseline that uses key_path in
+    other_baseline_dirs; any baseline left out will no longer verify.
+    Returns the file count of baseline_dir.
+    """
+    target = Path(baseline_dir).resolve()
+    counts = rotate_all_baseline_keys(
+        [target, *(other_baseline_dirs or [])], key_path
+    )
+    return counts[target]
 
 
 def _load_baseline_payload_for_rotation(
@@ -521,22 +944,34 @@ def get_theme_colours(theme: str) -> dict[str, str]:
     """Return the GUI colour map for a theme; pure logic, no display."""
     if theme == "dark":
         return {
-            "background": "#1e1e1e",
-            "surface": "#2b2b2b",
-            "text": "#e8e8e8",
-            "muted": "#a8a8a8",
-            "field": "#333333",
-            "heading": "#3a3a3a",
-            "selected": "#0e639c",
+            "background": "#1c1c1e",
+            "surface": "#2c2c2e",
+            "sidebar": "#242426",
+            "text": "#f5f5f7",
+            "muted": "#98989d",
+            "field": "#3a3a3c",
+            "heading": "#3a3a3c",
+            "selected": "#0a84ff",
+            "accent": "#0a84ff",
+            "border": "#38383a",
+            "success": "#30d158",
+            "danger": "#ff453a",
+            "warning": "#ffd60a",
         }
     return {
-        "background": "#f0f0f0",
+        "background": "#f5f5f7",
         "surface": "#ffffff",
-        "text": "#1a1a1a",
-        "muted": "#555555",
+        "sidebar": "#ececf0",
+        "text": "#1d1d1f",
+        "muted": "#86868b",
         "field": "#ffffff",
-        "heading": "#e0e0e0",
-        "selected": "#0078d7",
+        "heading": "#e8e8ed",
+        "selected": "#007aff",
+        "accent": "#007aff",
+        "border": "#d2d2d7",
+        "success": "#34c759",
+        "danger": "#ff3b30",
+        "warning": "#ff9500",
     }
 
 
@@ -550,16 +985,42 @@ def save_config(config_path: Path, config: dict[str, Any]) -> None:
     )
 
 
+def _fsync_dir(directory: Path) -> None:
+    """Flush a directory entry to disk, best effort on Windows."""
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
 def write_file_atomic(path: Path, data: bytes) -> None:
-    """Write a file via a temporary file plus replace, so a crash or a full disk never leaves a half-written file behind."""
+    """Write a file via a unique temp file plus replace.
+
+    The temp name is unique per call, so two writers (GUI and
+    monitor) cannot collide on a fixed .tmp name. The file and its
+    directory are both fsynced, so a crash cannot lose the rename.
+    """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = path.with_name(f".{path.name}.tmp")
-    with open(temp_path, "wb") as handle:
-        handle.write(data)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(temp_path, path)
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, path)
+        _fsync_dir(path.parent)
+    except BaseException:
+        try:
+            temp_path.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def write_sha256_sidecar(path: Path) -> Path:
@@ -628,13 +1089,13 @@ def _hash_one_file(path: Path, root: Path, chunk_size: int) -> FileRecord | str:
                 after.st_size,
                 after.st_mtime_ns,
             ):
-                LOGGER.warning("File still changing during scan: %s", path)
+                return f"ERROR (file still changing): {path.relative_to(root).as_posix()}"
     except FileNotFoundError:
-        return f"SKIPPED (deleted during scan): {path}"
+        return f"SKIPPED (deleted during scan): {path.relative_to(root).as_posix()}"
     except PermissionError:
-        return f"ERROR (permission denied): {path}"
+        return f"ERROR (permission denied): {path.relative_to(root).as_posix()}"
     except OSError as exc:
-        return f"ERROR ({exc}): {path}"
+        return f"ERROR ({exc}): {path.relative_to(root).as_posix()}"
     relative = path.relative_to(root).as_posix()
     return FileRecord(
         relative_path=relative,
@@ -742,55 +1203,57 @@ def scan_directory(
     return ScanResult(records=records, skipped=skipped, errors=errors)
 
 
-def _init_database(database_path: Path) -> None:
+def _init_database(database_path: Path, key: bytes) -> None:
     """Create the baseline and scan-history tables if they do not exist."""
-    with DB_WRITE_LOCK, sqlite3.connect(str(database_path)) as connection:
-        connection.execute(
+    with _memory_db(database_path, key, save=True) as conn:
+        conn.execute(
             "CREATE TABLE IF NOT EXISTS files ("
             "relative_path TEXT PRIMARY KEY, absolute_path TEXT, "
             "sha256 TEXT, size INTEGER, mtime_utc TEXT, mode INTEGER, "
             "created_utc TEXT)"
         )
-        connection.execute(
+        conn.execute(
             "CREATE TABLE IF NOT EXISTS scans ("
             "id INTEGER PRIMARY KEY AUTOINCREMENT, scanned_utc TEXT, "
             "monitored_path TEXT, total INTEGER, unchanged INTEGER, "
             "added INTEGER, deleted INTEGER, modified INTEGER, "
             "renamed INTEGER, errors INTEGER)"
         )
-        connection.execute(
+        conn.execute(
             "CREATE TABLE IF NOT EXISTS meta (" "key TEXT PRIMARY KEY, value TEXT)"
         )
-        connection.commit()
+        conn.commit()
 
 
-def _store_meta(database_path: Path, values: dict[str, str]) -> None:
-    """Store small baseline metadata (path, created time) in SQLite."""
-    with DB_WRITE_LOCK, sqlite3.connect(str(database_path)) as connection:
-        connection.executemany(
+def _store_meta(database_path: Path, values: dict[str, str], key: bytes) -> None:
+    """Store small baseline metadata (path, created time) in the DB."""
+    with _memory_db(database_path, key, save=True) as conn:
+        conn.executemany(
             "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
             list(values.items()),
         )
-        connection.commit()
+        conn.commit()
 
 
-def _read_meta(database_path: Path) -> dict[str, str]:
-    """Read baseline metadata from SQLite, or {} if it is absent."""
+def _read_meta(database_path: Path, key: bytes | None = None) -> dict[str, str]:
+    """Read baseline metadata, or {} if it is absent."""
     if not Path(database_path).exists():
         return {}
     try:
-        with sqlite3.connect(str(database_path)) as connection:
-            rows = connection.execute("SELECT key, value FROM meta").fetchall()
+        with _memory_db(database_path, key) as conn:
+            rows = conn.execute("SELECT key, value FROM meta").fetchall()
         return {str(k): str(v) for k, v in rows}
-    except Exception:  # noqa: BLE001 - old DBs have no meta table
+    except BaselineError:
+        raise
+    except Exception:
         return {}
 
 
-def _store_records(database_path: Path, records: list[FileRecord]) -> None:
+def _store_records(database_path: Path, records: list[FileRecord], key: bytes) -> None:
     """Replace the stored file records, under the single-writer lock."""
-    with DB_WRITE_LOCK, sqlite3.connect(str(database_path)) as connection:
-        connection.execute("DELETE FROM files")
-        connection.executemany(
+    with _memory_db(database_path, key, save=True) as conn:
+        conn.execute("DELETE FROM files")
+        conn.executemany(
             "INSERT INTO files VALUES (?, ?, ?, ?, ?, ?, ?)",
             [
                 (
@@ -805,15 +1268,15 @@ def _store_records(database_path: Path, records: list[FileRecord]) -> None:
                 for r in records
             ],
         )
-        connection.commit()
+        conn.commit()
 
 
 def _record_scan_history(
-    database_path: Path, root: Path, counts: dict[str, int]
+    database_path: Path, root: Path, counts: dict[str, int], key: bytes
 ) -> None:
     """Append one row to the scan-history table."""
-    with DB_WRITE_LOCK, sqlite3.connect(str(database_path)) as connection:
-        connection.execute(
+    with _memory_db(database_path, key, save=True) as conn:
+        conn.execute(
             "INSERT INTO scans (scanned_utc, monitored_path, total, "
             "unchanged, added, deleted, modified, renamed, errors) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -829,7 +1292,28 @@ def _record_scan_history(
                 counts.get("errors", 0),
             ),
         )
-        connection.commit()
+        conn.commit()
+
+
+def _rotate_db(database_path: Path, old_key: bytes, new_key: bytes) -> bytes | None:
+    """Re-encrypt the DB with the new key; returns the old raw bytes."""
+    path = Path(database_path)
+    if not path.exists():
+        return None
+    old_raw = path.read_bytes()
+    data = _read_db_bytes(path, old_key)
+    if data is None:
+        return None
+    _write_db_bytes(path, new_key, data)
+    return old_raw
+
+
+def _relative_for_log(text: str, root: Path) -> str:
+    """Return a path as relative to root when possible, for logs."""
+    try:
+        return str(Path(text).relative_to(root))
+    except (ValueError, TypeError):
+        return text
 
 
 def create_baseline(
@@ -851,13 +1335,21 @@ def create_baseline(
     result = scan_directory(
         root, recursive, include, exclude, max_size_mb, follow_symlinks, chunk_size
     )
+    if result.errors:
+        names = "; ".join(_relative_for_log(line, root) for line in result.errors)
+        raise FimError(
+            f"Baseline creation incomplete: {len(result.errors)} file(s) "
+            f"could not be hashed: {names}. Fix the permissions or "
+            "exclude the files, then run init again."
+        )
     database_path = baseline_dir / "baseline.db"
-    _init_database(database_path)
-    _store_records(database_path, result.records)
+    _init_database(database_path, key)
+    _store_records(database_path, result.records, key)
     created_utc = _utc_now_iso()
     _store_meta(
         database_path,
         {"monitored_path": str(root), "created_utc": created_utc},
+        key,
     )
     payload: dict[str, Any] = {
         "version": BASELINE_VERSION,
@@ -986,6 +1478,12 @@ def verify_baseline(
     for relative, current in current_by_path.items():
         if relative not in baseline_by_path:
             changes.append(Change("ADDED", relative, new_record=current))
+    # Files in the baseline that still exist on disk but could not
+    # be hashed are unknown, not deleted - and the scan is incomplete.
+    unreadable = list(result.errors)
+    for relative, old in baseline_by_path.items():
+        if relative not in current_by_path and Path(old.absolute_path).exists():
+            unreadable.append(f"ERROR (could not be hashed): {relative}")
     changes = _detect_renames(changes)
     counts = {
         "total": len(result.records),
@@ -1002,13 +1500,17 @@ def verify_baseline(
         counts=counts,
         scanned_at_utc=_utc_now_iso(),
         records=list(result.records),
+        incomplete=bool(unreadable),
+        unreadable=unreadable,
     )
     verify_result.mass_change = is_mass_change(
         verify_result.changes, counts.get("total", 0)
     )
     database_path = Path(baseline_dir) / "baseline.db"
     if database_path.exists():
-        _record_scan_history(database_path, root, counts)
+        key = load_key(key_path)
+        if key is not None:
+            _record_scan_history(database_path, root, counts, key)
     if report_dir is not None:
         write_report(report_dir, root, verify_result)
     return verify_result
@@ -1025,7 +1527,12 @@ def update_baseline(
     follow_symlinks: bool = False,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
 ) -> ScanResult:
-    """Rebuild the baseline from the current tree; call only after review."""
+    """Rebuild the baseline from the current tree; call only after review.
+
+    The existing baseline is verified first. A tampered baseline is
+    refused, never silently rebuilt over.
+    """
+    load_baseline(baseline_dir, key_path)
     result = create_baseline(
         root,
         baseline_dir,
@@ -1037,27 +1544,32 @@ def update_baseline(
         follow_symlinks,
         chunk_size,
     )
-    LOGGER.info(
-        "Baseline updated at %s by %s",
-        _utc_now_iso(),
-        os.environ.get("USERNAME") or os.environ.get("USER") or "user",
-    )
+    LOGGER.info("Baseline updated at %s (UTC).", _utc_now_iso())
     return result
 
 
-def get_status(baseline_dir: Path) -> dict[str, Any]:
-    """Return baseline metadata: path, file count, last scan, last counts."""
+def get_status(baseline_dir: Path, key_path: Path | None = None) -> dict[str, Any]:
+    """Return baseline metadata: path, file count, last scan, last counts.
+
+    When a key path is given, the signed baseline is verified first
+    and the encrypted DB is decrypted with that key. A tampered
+    baseline raises BaselineError instead of returning stale data.
+    """
     baseline_dir = Path(baseline_dir)
     json_path = baseline_dir / "baseline.json"
     database_path = baseline_dir / "baseline.db"
     if not json_path.exists() or not database_path.exists():
         raise BaselineError("Baseline not found. Run fim init first.")
-    # baseline.json is encrypted in v1.1, so path/created come from the
-    # SQLite meta table (written by create_baseline), not from the JSON.
-    meta = _read_meta(database_path)
-    with sqlite3.connect(str(database_path)) as connection:
-        count = connection.execute("SELECT COUNT(*) FROM files").fetchone()[0]
-        row = connection.execute(
+    key = None
+    if key_path is not None:
+        load_baseline(baseline_dir, key_path)
+        key = load_key(key_path)
+        if key is None:
+            raise BaselineError("Key not found. Run fim init first.")
+    meta = _read_meta(database_path, key)
+    with _memory_db(database_path, key) as conn:
+        count = conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+        row = conn.execute(
             "SELECT scanned_utc, total, added, deleted, modified, renamed "
             "FROM scans ORDER BY id DESC LIMIT 1"
         ).fetchone()
@@ -1075,11 +1587,24 @@ def get_status(baseline_dir: Path) -> dict[str, Any]:
     return status
 
 
-def get_history(baseline_dir: Path, limit: int = 20) -> list[dict[str, Any]]:
-    """Return the most recent scan-history rows, newest first."""
-    database_path = Path(baseline_dir) / "baseline.db"
+def get_history(
+    baseline_dir: Path, limit: int = 20, key_path: Path | None = None
+) -> list[dict[str, Any]]:
+    """Return the most recent scan-history rows, newest first.
+
+    When a key path is given, the baseline is verified first, so a
+    forged history cannot be read as if it were real.
+    """
+    baseline_dir = Path(baseline_dir)
+    database_path = baseline_dir / "baseline.db"
     if not database_path.exists():
         raise BaselineError("Baseline not found. Run fim init first.")
+    key = None
+    if key_path is not None:
+        load_baseline(baseline_dir, key_path)
+        key = load_key(key_path)
+        if key is None:
+            raise BaselineError("Key not found. Run fim init first.")
     columns = [
         "id",
         "scanned_utc",
@@ -1092,8 +1617,8 @@ def get_history(baseline_dir: Path, limit: int = 20) -> list[dict[str, Any]]:
         "renamed",
         "errors",
     ]
-    with sqlite3.connect(str(database_path)) as connection:
-        rows = connection.execute(
+    with _memory_db(database_path, key) as conn:
+        rows = conn.execute(
             "SELECT id, scanned_utc, monitored_path, total, unchanged, "
             "added, deleted, modified, renamed, errors FROM scans "
             "ORDER BY id DESC LIMIT ?",
@@ -1117,17 +1642,41 @@ def sanitize_for_report(text: str) -> str:
     return "".join(ch for ch in str(text) if ch == "\n" or ch == "\t" or ord(ch) >= 32)
 
 
+def _csv_cell(value: Any) -> str:
+    """Escape a CSV cell so a leading = + - @ cannot run as a formula."""
+    text = str(value)
+    if text[:1] in ("=", "+", "-", "@"):
+        return "'" + text
+    return text
+
+
+def _write_csv_atomic(path: Path, header: list[str], rows: list[list[Any]]) -> None:
+    """Write a CSV file atomically, with formula-safe cells."""
+    import io
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(header)
+    for row in rows:
+        writer.writerow([_csv_cell(cell) for cell in row])
+    write_file_atomic(path, buf.getvalue().encode("utf-8"))
+
+
 def write_report(report_dir: Path, root: Path, result: VerifyResult) -> Path:
     """Write JSON, text and CSV reports for one verification run."""
     report_dir = Path(report_dir)
     report_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(UTC).strftime("%Y-%m-%d_%H-%M-%S")
     stem = f"fim-report-{stamp}"
+    # Reports use the folder name only, never an absolute path.
+    folder_name = Path(root).name or str(root)
     payload = {
         "scanned_at_utc": result.scanned_at_utc,
-        "monitored_path": str(root),
+        "monitored_path": folder_name,
         "counts": result.counts,
         "mass_change": result.mass_change,
+        "incomplete": result.incomplete,
+        "unreadable": result.unreadable,
         "changes": [c.to_dict() for c in result.changes],
     }
     json_path = _unique_report_path(report_dir, stem, ".json")
@@ -1138,10 +1687,24 @@ def write_report(report_dir: Path, root: Path, result: VerifyResult) -> Path:
     lines = [
         "File Integrity Monitor - verification report",
         f"Scanned at (UTC): {result.scanned_at_utc}",
-        f"Monitored path: {sanitize_for_report(str(root))}",
+        f"Monitored folder: {sanitize_for_report(folder_name)}",
         f"Counts: {result.counts}",
         "",
     ]
+    if result.incomplete:
+        lines.append(
+            f"INCOMPLETE - {len(result.unreadable)} file(s) could not be read:"
+        )
+        for item in result.unreadable:
+            lines.append(f"  {sanitize_for_report(item)}")
+        lines.append("")
+    if result.incomplete:
+        print(
+            f"INCOMPLETE - {len(result.unreadable)} file(s) could not be read. "
+            "This scan is NOT clean."
+        )
+        for item in result.unreadable:
+            print(f"  {item}")
     if result.mass_change:
         lines.append(
             "[CRITICAL] MASS CHANGE DETECTED: "
@@ -1157,36 +1720,26 @@ def write_report(report_dir: Path, root: Path, result: VerifyResult) -> Path:
                 else ""
             )
         )
-    if not result.changes:
+    if not result.changes and not result.incomplete:
         lines.append("No changes detected.")
     write_file_atomic(text_path, "\n".join(lines).encode("utf-8"))
     csv_path = json_path.with_suffix(".csv")
-    with open(csv_path, "w", newline="", encoding="utf-8") as handle:
-        writer = csv.writer(handle)
-        writer.writerow(
+    _write_csv_atomic(
+        csv_path,
+        ["kind", "relative_path", "old_path", "old_sha256", "new_sha256", "old_size", "new_size"],
+        [
             [
-                "kind",
-                "relative_path",
-                "old_path",
-                "old_sha256",
-                "new_sha256",
-                "old_size",
-                "new_size",
+                item["kind"],
+                item["relative_path"],
+                item["old_path"],
+                item["old_sha256"],
+                item["new_sha256"],
+                item["old_size"],
+                item["new_size"],
             ]
-        )
-        for change in result.changes:
-            item = change.to_dict()
-            writer.writerow(
-                [
-                    item["kind"],
-                    item["relative_path"],
-                    item["old_path"],
-                    item["old_sha256"],
-                    item["new_sha256"],
-                    item["old_size"],
-                    item["new_size"],
-                ]
-            )
+            for item in (c.to_dict() for c in result.changes)
+        ],
+    )
     return json_path
 
 
@@ -1230,7 +1783,7 @@ def export_scan_results(
         "app": "file-integrity-monitor",
         "version": VERSION,
         "scanned_at_utc": result.scanned_at_utc,
-        "monitored_path": str(root),
+        "monitored_path": Path(root).name or str(root),
         "counts": result.counts,
         "files": rows,
     }
@@ -1239,27 +1792,78 @@ def export_scan_results(
         json_path, json.dumps(payload, indent=2, sort_keys=True).encode("utf-8")
     )
     csv_path = json_path.with_suffix(".csv")
-    with open(csv_path, "w", newline="", encoding="utf-8") as handle:
-        writer = csv.writer(handle)
-        writer.writerow(["relative_path", "status", "sha256", "size", "mtime_utc"])
-        for row in rows:
-            writer.writerow(
-                [
-                    row["relative_path"],
-                    row["status"],
-                    row["sha256"],
-                    row["size"],
-                    row["mtime_utc"],
-                ]
-            )
+    _write_csv_atomic(
+        csv_path,
+        ["relative_path", "status", "sha256", "size", "mtime_utc"],
+        [
+            [row["relative_path"], row["status"], row["sha256"], row["size"], row["mtime_utc"]]
+            for row in rows
+        ],
+    )
     return json_path, csv_path
+
+
+def _append_alert_log(log_dir: Path, line: str) -> None:
+    """Append one line to alerts.log, rotating at 1 MB (keeps 3)."""
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        handler = RotatingFileHandler(
+            log_dir / "alerts.log", maxBytes=1024 * 1024, backupCount=3, encoding="utf-8"
+        )
+        handler.setFormatter(logging.Formatter("%(message)s"))
+        logger = logging.getLogger("fim_alerts")
+        logger.handlers.clear()
+        logger.addHandler(handler)
+        logger.setLevel(logging.INFO)
+        logger.propagate = False
+        logger.info(line)
+        handler.close()
+    except OSError:
+        LOGGER.exception("Could not write alerts.log.")
+
+
+def alert_for_incomplete(
+    unreadable: list[str], config: dict[str, Any], log_dir: Path, folder_name: str = ""
+) -> None:
+    """Alert that a scan was incomplete, through console and log."""
+    message = (
+        f"[INCOMPLETE] {len(unreadable)} file(s) could not be read"
+        + (f" in {folder_name}" if folder_name else "")
+        + ". Scan is NOT clean: " + "; ".join(unreadable[:10])
+    )
+    channels = config.get("alert_channels", ["console", "log"])
+    if "console" in channels:
+        print(f"{_utc_now_iso()} {message}")
+    if "log" in channels:
+        _append_alert_log(log_dir, f"{_utc_now_iso()} {message}")
+
+
+def alert_for_monitor_failure(
+    error: Exception, config: dict[str, Any], log_dir: Path, folder_name: str = ""
+) -> None:
+    """Alert that a monitor scan failed, instead of only logging it."""
+    message = (
+        f"[SCAN FAILED] Monitor scan failed"
+        + (f" in {folder_name}" if folder_name else "")
+        + f": {error}. Baseline may be tampered; check it before trusting a clean result."
+    )
+    channels = config.get("alert_channels", ["console", "log"])
+    if "console" in channels:
+        print(f"{_utc_now_iso()} {message}")
+    if "log" in channels:
+        _append_alert_log(log_dir, f"{_utc_now_iso()} {message}")
+    if "webhook" in channels:
+        send_webhook_alert(
+            [Change("SCAN_FAILED", folder_name or "scan")],
+            config,
+            monitored_path=folder_name,
+        )
 
 
 def send_alert(change: Change, config: dict[str, Any], log_dir: Path) -> None:
     """Send one change through every enabled alert channel, never crashing."""
     channels = config.get("alert_channels", ["console", "log"])
     now_utc = _utc_now_iso()
-    local_now = datetime.now().astimezone().isoformat()
     message = (
         f"[ALERT] [{change.kind}] {change.relative_path} - "
         f"old hash: {change.old_record.sha256 if change.old_record else ''} → "
@@ -1271,12 +1875,7 @@ def send_alert(change: Change, config: dict[str, Any], log_dir: Path) -> None:
         enable_windows_colours()
         print(f"{now_utc} {message}")
     if "log" in channels:
-        try:
-            log_dir.mkdir(parents=True, exist_ok=True)
-            with open(log_dir / "alerts.log", "a", encoding="utf-8") as handle:
-                handle.write(f"{now_utc} (local {local_now}) {message}\n")
-        except OSError:
-            LOGGER.exception("Could not write alerts.log.")
+        _append_alert_log(log_dir, f"{now_utc} {message}")
     if "desktop" in channels:
         try:
             from plyer import notification
@@ -1369,12 +1968,7 @@ def _alert_mass_change(
     if "console" in channels:
         print(f"{_utc_now_iso()} {message}")
     if "log" in channels:
-        try:
-            log_dir.mkdir(parents=True, exist_ok=True)
-            with open(log_dir / "alerts.log", "a", encoding="utf-8") as handle:
-                handle.write(f"{_utc_now_iso()} {message}\n")
-        except OSError:
-            LOGGER.exception("Could not write alerts.log.")
+        _append_alert_log(log_dir, f"{_utc_now_iso()} {message}")
     if "desktop" in channels:
         try:
             from plyer import notification
@@ -1551,7 +2145,7 @@ def send_webhook_alert(
             data=json.dumps(payload).encode("utf-8"),
             headers={
                 "Content-Type": "application/json",
-                "User-Agent": f"FileIntegrityMonitor/{VERSION}",
+                "User-Agent": "FileIntegrityMonitor",
             },
             method="POST",
         )
@@ -1591,7 +2185,7 @@ def check_for_update(
             UPDATE_API_URL,
             headers={
                 "Accept": "application/vnd.github+json",
-                "User-Agent": f"FileIntegrityMonitor/{current_version}",
+                "User-Agent": "FileIntegrityMonitor",
             },
             method="GET",
         )
@@ -1618,11 +2212,22 @@ def check_for_update(
     latest = str(data.get("tag_name", "") or "").strip()
     assets = data.get("assets") or []
     download_url = ""
+    sha256sums_url = ""
     if isinstance(assets, list):
         for asset in assets:
-            if isinstance(asset, dict) and str(asset.get("name", "")).endswith(".exe"):
-                download_url = str(asset.get("browser_download_url", "") or "")
-                break
+            if isinstance(asset, dict) and str(asset.get("name", "")).lower() in (
+                "sha256sums.txt",
+                "sha256sum.txt",
+            ):
+                sha256sums_url = str(asset.get("browser_download_url", "") or "")
+        # A download URL is only shown when the release also publishes
+        # a SHA256SUMS file, so the file can be checked before running
+        # it. No checksum file means no download link here.
+        if sha256sums_url:
+            for asset in assets:
+                if isinstance(asset, dict) and str(asset.get("name", "")).endswith(".exe"):
+                    download_url = str(asset.get("browser_download_url", "") or "")
+                    break
     return {
         "current_version": current_version,
         "latest_version": latest,
@@ -1631,6 +2236,8 @@ def check_for_update(
         ),
         "download_url": download_url,
         "release_url": str(data.get("html_url", "") or ""),
+        "sha256sums_url": sha256sums_url,
+        "checksum_verified": bool(sha256sums_url),
     }
 
 

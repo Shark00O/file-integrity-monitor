@@ -1,11 +1,10 @@
 {
   "alert_channels": [
     "console",
-    "log",
-    "desktop"
+    "log"
   ],
   "baseline_path": "baseline",
-  "check_for_updates": true,
+  "check_for_updates": false,
   "exclude_patterns": [
     "*.tmp",
     "*.log",

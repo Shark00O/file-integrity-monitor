@@ -48,6 +48,14 @@ it is protected with DPAPI where that is available; otherwise the
 OS keyring is used when it is there, with the key file as a
 fallback. `fim.py rotate-key` replaces the key.
 
+## What is new in v1.2.1
+
+- Sharp GUI on Windows (DPI aware, PerMonitorV2 manifest).
+- Create Baseline in the GUI lists unreadable files and still
+  creates the baseline without them, instead of failing.
+- The app no longer scans its own baseline, logs or reports
+  folders when they sit inside the watched folder.
+
 ## What is new in v1.2
 
 Version 1.2.0 builds on v1.1.0. Nothing from v1.1 was removed, and
